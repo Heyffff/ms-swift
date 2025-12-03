@@ -1,0 +1,32 @@
+CUDA_VISIBLE_DEVICES=0,1,3,5 \
+NPROC_PER_NODE=4 \
+swift rlhf \
+    --rlhf_type grpo \
+    --reward_funcs format \
+    --model /data/hyf/bishe/Qwen3-0.6B \
+    --train_type lora \
+    --lora_rank 8 \
+    --lora_alpha 32 \
+    --dataset /data/hyf/bishe/longcite/train/subset_1w.jsonl \
+    --columns '{"prompt": "query", "response": "response"}' \
+    --use_chat_template false \
+    --torch_dtype bfloat16 \
+    --num_train_epochs 1 \
+    --per_device_train_batch_size 1 \
+    --per_device_eval_batch_size 1 \
+    --learning_rate 1e-4 \
+    --target_modules all-linear \
+    --gradient_accumulation_steps 16 \
+    --eval_steps 500 \
+    --save_steps 500 \
+    --save_total_limit 2 \
+    --logging_steps 5 \
+    --max_length 12000 \
+    --output_dir output \
+    --warmup_ratio 0.05 \
+    --dataloader_num_workers 4 \
+    --deepspeed zero3 \
+    --num_generations 8 \
+    --temperature 1.0 \
+    --log_completions true \
+    --beta 0.001

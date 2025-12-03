@@ -388,6 +388,11 @@ class PtEngine(InferEngine):
     def _infer_full(self, template: Template, inputs: Dict[str, Any], *, generation_config: GenerationConfig,
                     adapter_request: Optional[AdapterRequest], request_config: RequestConfig,
                     template_inputs) -> List[ChatCompletionResponse]:
+        
+        # hyf_edit 返回注意力
+        generation_config.output_attentions = True
+        self.model.set_attn_implementation("eager")
+
         # bos_token TODO: encoder-decoder
         generate_kwargs = {'generation_config': generation_config, **inputs}
         adapter_names = self._get_adapter_names(adapter_request)
@@ -396,6 +401,14 @@ class PtEngine(InferEngine):
         num_prompt_tokens = self._get_num_tokens(inputs)
         generate_kwargs = template.prepare_generate_kwargs(generate_kwargs, model=self.model)
         output = dict(template.generate(self.model, **generate_kwargs))
+
+        # hyf_edit 打印注意力
+        if "attentions" in output:
+            attn = output["attentions"]
+            print("=== SELF ATTENTION ===")
+            print(attn)
+            exit()
+
         output.pop('past_key_values', None)
         batched_generate_ids = output['sequences']
         batched_generate_ids = template.get_generate_ids(batched_generate_ids, num_prompt_tokens)
