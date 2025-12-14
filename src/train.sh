@@ -1,13 +1,13 @@
-CUDA_VISIBLE_DEVICES=0,1,3,5 \
-NPROC_PER_NODE=4 \
+CUDA_VISIBLE_DEVICES=0,1 \
+NPROC_PER_NODE=2 \
 swift rlhf \
     --rlhf_type grpo \
     --reward_funcs format \
-    --model /data/hyf/bishe/Qwen3-0.6B \
+    --model /home/hyf/bishe/Qwen3-0.6B \
     --train_type lora \
     --lora_rank 8 \
     --lora_alpha 32 \
-    --dataset /data/hyf/bishe/longcite/train/subset_1w.jsonl \
+    --dataset /home/hyf/bishe/longcite/train/subset_2k.jsonl \
     --columns '{"prompt": "query", "response": "response"}' \
     --use_chat_template false \
     --torch_dtype bfloat16 \
@@ -16,17 +16,17 @@ swift rlhf \
     --per_device_eval_batch_size 1 \
     --learning_rate 1e-4 \
     --target_modules all-linear \
-    --gradient_accumulation_steps 16 \
+    --gradient_accumulation_steps 1 \   # 指定的GPU一起推理一次(每个GPU一次一个rollout) 就叫一次step
     --eval_steps 500 \
     --save_steps 500 \
     --save_total_limit 2 \
     --logging_steps 5 \
-    --max_length 12000 \
+    --max_length 1024 \
     --output_dir output \
     --warmup_ratio 0.05 \
     --dataloader_num_workers 4 \
-    --deepspeed zero3 \
-    --num_generations 8 \
+    --deepspeed zero2 \
+    --num_generations 2 \
     --temperature 1.0 \
     --log_completions true \
     --beta 0.001

@@ -406,8 +406,8 @@ class PtEngine(InferEngine):
         if "attentions" in output:
             attn = output["attentions"]
             print("=== SELF ATTENTION ===")
-            print(attn)
-            exit()
+            # print(attn)   # 会输出内容 说明qwen3支持输出注意力
+            # exit()
 
         output.pop('past_key_values', None)
         batched_generate_ids = output['sequences']
