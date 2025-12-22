@@ -27,6 +27,12 @@ from ..protocol import (ChatCompletionResponse, ChatCompletionResponseChoice, Ch
 from .infer_engine import InferEngine
 from .utils import AdapterRequest, InferStreamer, LogitsStreamer, TokensIteratorStreamer, prepare_generation_config
 
+# =========== hyf_edit ============
+import re
+_C_TAG_RE = re.compile(r"<C(\d+)>")
+_STMT_OPEN_RE = re.compile(r"<statement>")
+_STMT_CLOSE_RE = re.compile(r"</statement>")
+# =========== hyf_edit ============
 
 class _GenerationConfig(GenerationConfig):
 
@@ -385,6 +391,192 @@ class PtEngine(InferEngine):
                 res.append(ChatCompletionResponse(model=self.model_name, choices=choices, usage=usage_info))
         return res
 
+    # ========= hyf_edit ==========
+    def prompt_text_and_token_spans_from_ids(self, prompt_ids, tokenizer):
+        """
+        返回:
+        prompt_text: str
+        spans: List[(char_start, char_end)]  # 每个 prompt token 在 prompt_text 中对应的字符区间
+        说明：严格基于 prompt_ids 的 decode 增量构造，保证 token 下标与 attention 完全一致。
+        """
+        spans = []
+        pieces = []
+        prev_text = ""
+        for tid in prompt_ids:
+            # 增量 decode：避免一次性 decode 导致很难把 token 对齐到字符位置
+            pieces.append(int(tid))
+            cur_text = tokenizer.decode(pieces, skip_special_tokens=False)
+            # 新增部分就是本 token 对应的文本（在多数 BPE 下成立；特殊 token 也能覆盖）
+            add = cur_text[len(prev_text):]
+            s = len(prev_text)
+            e = len(cur_text)
+            spans.append((s, e))
+            prev_text = cur_text
+        return prev_text, spans
+
+    def build_chunk_token_groups_from_prompt_text(self, prompt_text: str, token_spans):
+        """
+        只在 [Document Start] 与 [Document End] 之间切 chunk，避免最后一个 chunk 吃到问题。
+        chunk 内容范围：[<Ck>结束, min(下一个<C*>开始, doc_end_start))
+        """
+        # 1) 找 Document 区间
+        doc_start = prompt_text.find("[Document Start]")
+        doc_end = prompt_text.find("[Document End]")
+        if doc_start == -1:
+            doc_start = 0
+        else:
+            doc_start = doc_start + len("[Document Start]")
+        if doc_end == -1:
+            doc_end = len(prompt_text)
+
+        # 2) 只在 doc 区间内找 <Ck>
+        tags = []
+        for m in _C_TAG_RE.finditer(prompt_text):
+            if doc_start <= m.start() < doc_end:
+                tags.append((m.start(), m.end(), int(m.group(1))))
+        if not tags:
+            return {}
+
+        # 3) chunk 内容字符范围：[tag_end, next_tag_start) 并截断到 doc_end
+        ranges = []
+        for idx, (s, e, cid) in enumerate(tags):
+            next_s = tags[idx + 1][0] if idx + 1 < len(tags) else doc_end
+            ranges.append((cid, e, min(next_s, doc_end)))
+
+        # 4) char range -> token indices（基于 token_spans，严格与 prompt_ids 对齐）
+        chunk2toks = {}
+        for cid, cs, ce in ranges:
+            toks = []
+            for ti, (ts, te) in enumerate(token_spans):
+                if te <= cs:
+                    continue
+                if ts >= ce:
+                    break
+                toks.append(ti)
+            if toks:
+                chunk2toks[cid] = toks
+        return chunk2toks
+
+    def aggregate_attn_to_chunks(self, attn_vec, chunk2toks, mode="mean"):
+        out = {}
+        for cid, toks in chunk2toks.items():
+            if not toks:
+                out[cid] = 0.0
+                continue
+            s = float(sum(attn_vec[t] for t in toks))
+            out[cid] = s / len(toks) if mode == "mean" else s
+        return out
+
+    def gen_text_and_token_spans_from_ids(self, gen_ids, tokenizer):
+        """
+        和 prompt_text_and_token_spans_from_ids 同理：
+        返回生成文本 gen_text，以及每个生成 token 对应的字符区间 spans。
+        """
+        spans = []
+        pieces = []
+        prev_text = ""
+        for tid in gen_ids:
+            pieces.append(int(tid))
+            cur_text = tokenizer.decode(pieces, skip_special_tokens=False)
+            s = len(prev_text)
+            e = len(cur_text)
+            spans.append((s, e))
+            prev_text = cur_text
+        return prev_text, spans
+
+    def build_statement_token_groups_from_gen_text(self, gen_text: str, gen_token_spans):
+        """
+        返回：
+        stmt_ranges: List[ (stmt_idx, char_start, char_end, stmt_text, citations) ]
+        stmt2toks: Dict[stmt_idx -> List[token_idx_in_gen]]
+        说明：
+        - stmt_text 是 <statement> ... </statement> 内的“可读内容”（去掉 tag 与 cite）。
+        - citations 是每个语句的引用，形式如：[1, 2, 3]。
+        """
+        # 1) 找所有 <statement>...</statement> 的整体区间
+        opens = [m for m in _STMT_OPEN_RE.finditer(gen_text)]
+        closes = [m for m in _STMT_CLOSE_RE.finditer(gen_text)]
+        if not opens or not closes:
+            return [], {}
+
+        # 简单配对：按出现顺序配对（假设格式规范、不嵌套）
+        pairs = []
+        ci = 0
+        for oi, om in enumerate(opens):
+            # 找第一个在 open 之后的 close
+            while ci < len(closes) and closes[ci].start() < om.end():
+                ci += 1
+            if ci >= len(closes):
+                break
+            cm = closes[ci]
+            pairs.append((om.end(), cm.start()))  # 内容区间：open_end ~ close_start
+            ci += 1
+
+        # 2) 将每个 statement 的内容字符区间映射到 token 下标
+        stmt2toks = {}
+        stmt_ranges = []
+        for stmt_idx, (cs, ce) in enumerate(pairs):
+            toks = []
+            for ti, (ts, te) in enumerate(gen_token_spans):
+                if te <= cs:
+                    continue
+                if ts >= ce:
+                    break
+                toks.append(ti)
+            if toks:
+                stmt2toks[stmt_idx] = toks
+
+            # 3) 提取 statement 的可读文本（去掉 <cite> 标签）
+            raw = gen_text[cs:ce]
+            raw = re.sub(r"<cite>.*?</cite>", "", raw, flags=re.DOTALL)  # 去掉 <cite> 标签
+            raw = raw.strip()
+
+            # 4) 解析引用（使用你定义的 `parse_citations` 方法）
+            citations = self.parse_citations(gen_text[cs:ce])
+
+            stmt_ranges.append((stmt_idx, cs, ce, raw, citations))  # 记录引用内容
+
+        return stmt_ranges, stmt2toks
+
+    def aggregate_chunk_attn_over_steps(self, attn_steps, step_indices, mode="mean"):
+        """
+        attn_steps: List[Dict[cid->score]]，长度=生成token数（或生成步数）
+        step_indices: 属于某个 statement 的生成 token 下标列表
+        返回：Dict[cid->aggregated_score]
+        """
+        if not step_indices:
+            return {}
+
+        # 收集所有 cid
+        all_cids = set()
+        for si in step_indices:
+            all_cids.update(attn_steps[si].keys())
+
+        out = {}
+        for cid in all_cids:
+            vals = [attn_steps[si].get(cid, 0.0) for si in step_indices]
+            out[cid] = sum(vals) / len(vals) if mode == "mean" else sum(vals)
+        return out
+
+    def parse_citations(self, cite_text: str) -> List[int]:
+        """
+        解析 `<cite>` 标签中的引用，返回一个展开后的索引列表。
+        如果 `<cite></cite>` 是空的，返回空列表。
+        """
+        # 正则表达式：匹配 [start-end] 格式的引用
+        pattern = r"\[(\d+)-(\d+)\]"  # 匹配 [数字-数字] 的格式
+        
+        # 使用 re.findall 查找所有匹配项，返回的是 [(start1, end1), (start2, end2), ...]
+        citations = re.findall(pattern, cite_text)
+        
+        # 将每个 [start-end] 展开为 [start, start+1, ..., end]
+        citation_list = []
+        for start, end in citations:
+            citation_list.extend(range(int(start), int(end) + 1))  # 扩展为连续的数字
+        
+        return citation_list
+    # ========= hyf_edit ==========
+
     def _infer_full(self, template: Template, inputs: Dict[str, Any], *, generation_config: GenerationConfig,
                     adapter_request: Optional[AdapterRequest], request_config: RequestConfig,
                     template_inputs) -> List[ChatCompletionResponse]:
@@ -403,11 +595,23 @@ class PtEngine(InferEngine):
         output = dict(template.generate(self.model, **generate_kwargs))
 
         # hyf_edit 打印注意力
+        attn_retrieval_head = []
         if "attentions" in output:
             attn = output["attentions"]
-            print("=== SELF ATTENTION ===")
-            # print(attn)   # 会输出内容 说明qwen3支持输出注意力
-            # exit()
+            layer_idx, head_idx = 22, 23
+            for step_attn in attn:
+                a = step_attn[layer_idx][0, head_idx, -1, :]
+                attn_retrieval_head.append(a.detach().cpu().tolist())
+                # a = step_attn[layer_idx][:, head_idx, -1, :]
+                # attn_retrieval_head.append(a.detach().cpu().tolist())
+                # print(
+                #     f"[ATTN] layer={layer_idx}, head={head_idx}, "
+                #     f"steps={len(attn_retrieval_head)}, "
+                #     f"first_step_shape="
+                #     f"(batch_size={len(attn_retrieval_head[0])}, "
+                #     f"seq_len={len(attn_retrieval_head[0][0])}), "
+                #     f"prompt_len={num_prompt_tokens}"
+                # )
 
         output.pop('past_key_values', None)
         batched_generate_ids = output['sequences']
@@ -428,6 +632,66 @@ class PtEngine(InferEngine):
                 # ignore pad_token
                 masks = generate_ids != self.tokenizer.pad_token_id
                 generate_ids = generate_ids[masks].tolist()
+
+                # ===== hyf_edit: extract token-level attention + aggregate to sentence-level =====
+                attn_sent_matrix = None  # 最终想要的：out_sent x prompt_sent
+                if "attentions" in output:
+                    attn = output["attentions"]
+                    layer_idx, head_idx = 22, 23
+
+                    # 1) prompt_ids：batch=1，直接用 attention_mask 拿有效prompt（你说没有padding，但这样更稳）
+                    prompt_ids = inputs["input_ids"][i]
+                    if "attention_mask" in inputs:
+                        prompt_ids = prompt_ids[inputs["attention_mask"][i].bool()]
+                    prompt_ids = prompt_ids.tolist()
+                    prompt_len = len(prompt_ids)
+
+                    # 1.1) 从 prompt_ids 严格构造 prompt_text + token_spans（与 attention 完全对齐）
+                    prompt_text, token_spans = self.prompt_text_and_token_spans_from_ids(prompt_ids, self.tokenizer)
+
+                    # 1.2) 用 prompt_text 里的 <Ck> 定位 chunk，再映射回 token 下标
+                    chunk2toks = self.build_chunk_token_groups_from_prompt_text(prompt_text, token_spans)
+                    for cid, toks in sorted(chunk2toks.items()):
+                        text = self.tokenizer.decode([prompt_ids[t] for t in toks], skip_special_tokens=False)
+                        text = text.replace("\n", "\\n")
+
+                    # 2) token-level attention：attn_steps[T][prompt_len]
+                    attn_steps = []
+                    for step_attn in attn:
+                        # step_attn[layer_idx] 形状通常是 [1, H, 1, prompt_len]（你已验证最后一维=prompt_len）
+                        a = step_attn[layer_idx][0, head_idx, -1, :].detach().cpu().tolist()  # batch固定1
+                        attn_steps.append(self.aggregate_attn_to_chunks(a, chunk2toks))
+
+                    # 3.1) 生成侧对齐：gen_text + gen_token_spans
+                    gen_text, gen_token_spans = self.gen_text_and_token_spans_from_ids(generate_ids, self.tokenizer)
+
+                    # 3.2) 按 <statement> 切 statement -> token indices
+                    stmt_ranges, stmt2toks = self.build_statement_token_groups_from_gen_text(gen_text, gen_token_spans)
+
+                    # 3.2) 对每个 statement，把它包含的 token steps 对应的 chunk-attn 再聚合
+                    stmt_attn = []
+                    for stmt_idx, cs, ce, stmt_text, citations in stmt_ranges:
+                        toks = stmt2toks.get(stmt_idx, [])
+                        chunk_attn = self.aggregate_chunk_attn_over_steps(attn_steps, toks, mode="mean")
+                        stmt_attn.append({
+                            "stmt_idx": stmt_idx,
+                            "stmt_text": stmt_text,  # 语句的文本，去掉了 <cite> 标签
+                            "chunk_attn": chunk_attn,  # 注意力分数（按 chunk 聚合）
+                            "num_tokens": len(toks),
+                            "citations": citations,  # 加入引用信息
+                        })
+                    # print("===== 聚合后的句子及其 attention =====")
+                    # for stmt in stmt_attn:
+                    #     stmt_text = stmt["stmt_text"]
+                    #     chunk_attn = stmt["chunk_attn"]
+                    #     citations = stmt["citations"]
+                    #     print(f"语句 {stmt['stmt_idx']}:")
+                    #     print(f"  句子: {stmt_text}")
+                    #     print(f"  聚合后的注意力分数: {chunk_attn}")
+                    #     print(f"  引用内容: {citations}")
+                    #     print("---------------------------------------------------")
+                    # ===== hyf_edit end =====
+
                 logprobs_list = None
                 if batched_logprobs is not None:
                     logprobs_list = [
@@ -440,6 +704,18 @@ class PtEngine(InferEngine):
                 finish_reason = self._get_finish_reason(generation_config.max_new_tokens, len(generate_ids), True)
                 toolcall = self._get_toolcall(response, template)
                 token_ids = generate_ids if request_config.return_details else None
+
+                # ===== hyf_edit end =====
+                # 组合生成的文本和 stmt_attn 信息
+                response_dict = {
+                    "generated_text": response,  # 原来的生成文本
+                    "stmt_attn": stmt_attn  # 注意力信息
+                }
+
+                # 将字典转为 JSON 字符串
+                response = json.dumps(response_dict, ensure_ascii=False)
+                # ===== hyf_edit end =====
+
                 choices.append(
                     ChatCompletionResponseChoice(
                         index=j,

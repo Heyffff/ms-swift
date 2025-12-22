@@ -149,3 +149,6 @@ megatron_output/
 
 # ast template
 ast_index_file.py
+
+src/output_qwen3_8b_sft_full/*
+src/output/*
